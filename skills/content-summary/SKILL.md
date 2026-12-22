@@ -1,13 +1,14 @@
 ---
 name: content-summary
-description: Summarize documents and subtitles — PDF/DOCX/MD/TXT files, SRT/VTT/ASS/LRC subtitle files, YouTube/Bilibili video links (subtitle-first, frame-extraction fallback for subtitled-less screen/PPT videos), pasted transcripts. Extract key points, generate structured summaries with timestamps and terminology glossary. Use when asked to 总结/精读 a document, subtitle file, or video link.
+description: Summarize documents and subtitles — PDF/DOCX/MD/TXT files, SRT/VTT/ASS/LRC subtitle files, YouTube/Bilibili video links (subtitle-first, local faster-whisper audio transcription fallback when no subtitles, frame-extraction fallback for screen/PPT videos), pasted transcripts. Extract key points, generate structured summaries with timestamps and terminology glossary. Use when asked to 总结/精读 a document, subtitle file, video link, or 音视频转写+总结.
+version: "1.1.0"
 ---
 
 # Content Summary（文档 · 字幕 · 视频）
 
 对**文档**（PDF/DOCX/MD/TXT）、**字幕文件**（SRT/VTT/ASS/LRC/JSON）、**视频链接**
-（YouTube/B站：字幕优先，无字幕时拆帧视觉兜底）做结构化总结：先无损提取纯文本，
-再按统一模板产出摘要。
+（YouTube/B站：字幕优先；无字幕时口播/播客→本地音频转写，PPT/录屏→拆帧视觉兜底）
+做结构化总结：先无损提取纯文本，再按统一模板产出摘要。
 
 ## 何时使用
 
@@ -16,13 +17,29 @@ description: Summarize documents and subtitles — PDF/DOCX/MD/TXT files, SRT/VT
 - 用户直接在对话里粘贴带时间戳的转录文本要求总结
 - 用户要求生成大纲、执行摘要、带时间戳的章节笔记、术语表
 
+## 第零步：环境预检（下载/转写动作前先跑）
+
+```bash
+P=scripts/preflight.py
+python3 $P                       # 工具链 / 模型缓存 / cookie / 硬件
+python3 $P --url "<视频链接>"     # 附加: 元数据 + 字幕轨分类（识别登录墙/仅弹幕）
+python3 $P --network             # 附加: hf-mirror 连通性
+python3 $P --json                # 机器可读
+```
+
+- yt-dlp/ffmpeg/ffprobe 缺失时 exit 1，停手告知用户。
+- `[warn]` 项决定后续路径：无浏览器 profile 且无 BBDown → B站登录墙视频直接问用户
+  （cookie / 音频转写 / 放弃）；模型缓存「仅配置无权重」→ 首次转写会从 hf-mirror 下载。
+- CPU 无 GPU 时转写慢：先告知用户预期，必要时后台跑。
+
 ## 第一步：识别输入并提取纯文本
 
 | 输入 | 提取方式 |
 | --- | --- |
 | 字幕文件 `.srt/.vtt/.ass/.lrc/.json` | `python3 scripts/subtitle_extract.py <file>`（自带，零依赖） |
-| PDF | `pdftotext -layout <file> -`；不可用时 read_file 直接读（自动转换） |
-| DOCX | `libreoffice --headless --convert-to txt <file>`；或直接 read_file |
+| PDF（有文本层） | `pdftotext -layout <file> -`；文本量 <500 字符视为无文本层 → 转 OCR 兜底 |
+| 扫描版 PDF（无文本层） | `pdftoppm -r 150 -png <file> pages/page` → `read_file` 逐页看图 OCR（本机 `tesseract`/`libreoffice` 未装；有 tesseract 时可用它） |
+| DOCX | `libreoffice --headless --convert-to txt <file>`；未装 libreoffice 时直接 read_file |
 | MD/TXT/HTML | read_file 直读 |
 | 视频链接 | 见下节"视频链接抽取" |
 | 对话内粘贴文本（常带 `[mm:ss]`） | **跳过提取**，直接总结；几乎都是口播 ASR 转写，遵守"ASR 噪音归一"规则 |
@@ -47,13 +64,21 @@ yt-dlp --skip-download --write-subs --write-auto-subs \
 
 - **手动字幕 > AI 生成字幕**：`--list-subs` 里无 `auto-` 前缀的轨道优先；
   AI 轨（`zh-Hans-auto-…` 之类）拿到后必须加 `--dedupe` 再清洗。
-- B站登录墙：yt-dlp 提示需登录/大会员时用 `yt-dlp --cookies-from-browser` 或告知用户，
-  **不要猜凭证、不要绕过付费限制**。若环境装有 BBDown，可用
-  `BBDown "<URL>" --sub-only --skip-ai false --select-lang zh-Hans --work-dir <dir>`
-  只抽字幕（含 B站 AI 字幕，`--skip-ai false` 即不跳过 AI 轨），认证失败时先 `BBDown login`。
-- 无任何字幕时，按视频形态选兜底路径（见"视觉兜底"节）：口播/访谈类→征求用户后走
-  音频转写（whisper 类）；PPT/录屏/演示类→`yt-dlp -f "bv*[height<=720]+ba"` 下载视频
-  后拆帧做视觉分析；**纯音乐/画面无信息量的视频两条路都救不了，如实告知**。
+- **B站字幕必须登录态**：未登录时 `--list-subs` 通常只显示 `danmaku xml`（弹幕，不是字幕）
+  或提示 `Subtitles are only available when logged in`。处置顺序：
+  1. preflight 查到浏览器 profile → `yt-dlp --cookies-from-browser <browser>`；
+  2. 无 profile 或失败 → 问用户三选一：提供 cookie（`--cookies cookies.txt`）/
+     安装 BBDown 并 `BBDown login` / 走音频转写兜底；
+  3. **不猜凭证、不绕过大会员/付费限制**。
+- **多 P / 合集**：日志出现 `Extracting videos in anthology` 即多 P；先用
+  `yt-dlp -J --flat-playlist "<URL>"` 看条目，再用 `-p 1` / `--playlist-items` 选 P。
+- 若装有 BBDown，可只抽字幕（含 B站 AI 字幕）：
+  `BBDown "<URL>" --sub-only --skip-ai false --select-lang zh-Hans --work-dir <dir>`，
+  认证失败先 `BBDown login`。
+- 无任何字幕时按视频形态选兜底（先问用户，再动手）：
+  - **口播/访谈/播客** → 音频转写（见"音频转写兜底"节）
+  - **PPT/录屏/演示** → 下载视频后拆帧视觉分析（见"视觉兜底"节）
+  - **纯音乐/画面无信息量** → 两条路都救不了，如实告知
 - YouTube 若装了 `youtube-transcript-api` 可直接取转录（1.x 版本用
   `YouTubeTranscriptApi().fetch(...).to_raw_data()`，旧版用 `get_transcript` 类方法），
   但它是第三方依赖，缺失时不要擅自安装，走 yt-dlp 路径即可。
@@ -75,6 +100,44 @@ python3 $S input.srt -o out.txt         # 落盘
 中文条目拼接不粘词、`\N` 换行合并。
 
 退出码约定（便于脚本化串联）：`0` 成功；`1` 格式无法识别（透传原文）；`2` 未提取到条目。
+
+其余脚本：`preflight.py`（第零步）、`transcribe_audio.py`（音频转写兜底）、
+`chunk_transcript.py`（长文本分块）、`verify_quotes.py`（交付前校验）。
+
+### 音频转写兜底：口播/访谈/播客（无字幕时）
+
+自带 `scripts/transcribe_audio.py`：faster-whisper 本地转写，输出 SRT 后直接接
+`subtitle_extract.py` 清洗。**先问用户是否接受转写耗时**（CPU 无 GPU 时长音频很慢）。
+
+```bash
+T=scripts/transcribe_audio.py
+# 1) B站无登录只取音频轨(格式 30280=121k，免登录可下)：yt-dlp -F "$URL" 确认
+yt-dlp -f 30280 -o audio.m4a "$URL"            # 其他站点: yt-dlp -x --audio-format m4a -o audio.m4a "$URL"
+
+# 2) 转写 -> SRT（首次自动从 HF_ENDPOINT=https://hf-mirror.com 下模型；长音频按静音切块+缓存可续跑）
+python3 $T audio.m4a -o video.srt --lang zh --model medium \
+        --hotwords "ETF,纳指,美联储" --initial-prompt "以下是中文投资口播，含专有名词和数字"
+
+# 3) 清洗：SRT -> 带时间戳文本，再按原流程总结
+python3 scripts/subtitle_extract.py video.srt --format stamps --stats
+```
+
+模型档位（本机权重体积实测）：
+
+| 模型 | 权重 | 适用 |
+| --- | --- | --- |
+| `tiny` / `base` | `tiny`≈75MB | 冒烟测试、清晰短音频 |
+| `small` | ~484MB | 快速预览、先看转写质量 |
+| `medium` | ~1.5GB | 脚本默认档（CPU 4 核/7GB 级），精度/内存平衡 |
+| `large-v3-turbo` | ~1.6GB | 高精度；无 GPU 更慢，有 GPU 优先 |
+
+- 长音频默认每 ~180s 静音点切块（`--chunk-sec`，0 关闭）；每块结果缓存于
+  `~/.cache/content-summary/transcribe/<name>-<hash>/`，中断重跑自动跳过已完成块；
+  `--force` 重转，`--clean-cache` 成功后清理缓存。
+- 若 `faster-whisper` 的 av 解码报 `metadata_errors`（本机 av 版本不兼容）：脚本已用
+  `wave`+`numpy` 读 16k wav 绕开，不要直接把文件路径传给 `model.transcribe`。
+- 转写文本仍按"ASR 噪音归一"规则处理；引用时保留原话并在文末给"转写修正对照表"。
+- 转写结果为空（exit 2）：查音频是否有声、`--lang` 是否对、换模型重试。
 
 ### 视觉兜底：无字幕视频拆帧分析（PPT/录屏/演示类）
 
@@ -135,6 +198,19 @@ python3 $F video.mp4 -o ./frames --start 20:00 --end 45:00 --fps 0.5  # 只拆�
 先建立「片段→内容主题」对照，再把同一主题的字幕段/帧归到同一章节；每章让读者
 不看原视频也能完全理解。仅当用户明确要"章节大纲/带时间戳笔记"时才按时间线组织。
 
+### 长文本分块（>3 万字符 / 长视频）
+
+```bash
+# 先产出带时间戳文本，再按字符预算切块（保留时间戳）
+python3 scripts/subtitle_extract.py video.srt --format stamps -o video.stamps.txt
+python3 scripts/chunk_transcript.py video.stamps.txt -o ./chunks --max-chars 12000 --overlap 1
+```
+
+- 读 `chunks/manifest.tsv`，按 `chunk_001.txt`… 顺序逐块提炼要点（每条尽量保留 `[mm:ss]`），
+  全部块读完后汇总总摘要；不要只读首块。
+- 块被截断或上下文断裂时调小 `--max-chars` 重切（会自动清理旧 `chunk_*.txt`）。
+- 完成后跑「交付前校验」。
+
 ## 输出模板
 
 ```markdown
@@ -168,11 +244,32 @@ python3 $F video.mp4 -o ./frames --start 20:00 --end 45:00 --fps 0.5  # 只拆�
 | 原转写 | 归一 | 依据 |
 ```
 
+## 交付前校验（引文与时间戳可回查）
+
+```bash
+python3 scripts/verify_quotes.py {title}.summary.md --transcript video.srt \
+    --frames-manifest frames/frames_manifest.tsv --window 20
+```
+
+- 检查：时间戳越界；带时间戳引文是否在该时间窗内找得到（模糊匹配容忍 ASR 错字）；
+  无时间戳引文全文命中告警；`frame_XXXX` 是否存在且与 manifest 时间一致。
+- exit 1 → 回查原文修正摘要后再交付；若确为 ASR 错字导致不匹配，在"转写修正对照表"说明。
+- `--transcript` 支持 SRT/VTT 或 `subtitle_extract.py --format stamps` 文本。
+
 ## 落盘规范（长内容/用户要文件时）
 
-同一目录产出两个文件，便于回查核对：
-`{title}.transcript.txt`（清洗后全文）+ `{title}.summary.md`（摘要）。
-用临时目录时选私有路径（如 `mktemp -d`），不要写固定共享文件名。
+默认写到 `~/content-summary/<来源标识>/`（视频用 BV 号/视频 ID，文档用短 slug）：
+
+```text
+~/content-summary/<来源标识>/
+├── {title}.summary.md        # 摘要（输出模板）
+├── {title}.transcript.txt    # 清洗后全文（stamps 或连贯文本）
+├── frames/                   # 仅视觉兜底路径：frame_*.jpg + frames_manifest.tsv
+└── (按需) {title}.srt / video.stamps.txt / chunks/ + manifest.tsv
+```
+
+- 临时试验用 `mktemp -d` 私有目录，不要写固定共享文件名。
+- 转写中间缓存默认在 `~/.cache/content-summary/transcribe/`，不污染产出目录。
 
 ## 硬性规则
 
@@ -181,8 +278,8 @@ python3 $F video.mp4 -o ./frames --start 20:00 --end 45:00 --fps 0.5  # 只拆�
 2. **量化数据保真**：数字、百分比、型号、人名原样保留，不四舍五入不改写。
 3. **时间戳引用**：字幕类总结中，关键要点尽量附 `--format stamps` 的时间戳，方便回看核对。
 4. **中立转述**：视频观点标注"讲者认为"，不与事实陈述混同。
-5. **长文本分块**：提取文本 > 3 万字符时，按分段逐块提炼要点再汇总，
-   不要中途截断后凭前半部分总结。
+5. **长文本分块**：提取文本 > 3 万字符时，用 `scripts/chunk_transcript.py` 切块后
+   逐块提炼要点再汇总（见"长文本分块"节），不要中途截断后凭前半部分总结。
 6. **ASR 噪音归一**：口播转写常把专名/单位听错（"变脸"=billion、"skill AI"=Scale AI、
    "拆CBT"=ChatGPT）。仅当上下文有 ≥2 处独立印证或事实确凿时才归一，
    并在文末列"转写修正对照表"；孤证存疑的保留原样并标 `[原转写如此]`，严禁猜测补全。
@@ -203,9 +300,16 @@ python3 $F video.mp4 -o ./frames --start 20:00 --end 45:00 --fps 0.5  # 只拆�
 | 拆帧 0 输出或极少帧 | scene 阈值高于实际画面变化 | 阈值减半重试（0.3→0.15→0.05）；静态画面多的视频改 `--fps` 均匀采样 |
 | 拆帧后帧数 >300 | fps 过高 / 长视频 | 降档（--fps 0.2）或 `--start/--end` 分段拆，分批 ≤30 帧分析 |
 | 帧图文字看不清 | 720p 下采样 + 小字号 | 重下 `bv*[height<=1080]`，或对该时间段用更高 fps 补帧 |
+| `Subtitles are only available when logged in` / `--list-subs` 仅 `danmaku xml` | B站登录墙或未登录 | 浏览器 cookie 不可用就按上面三选一流程问用户；或走音频转写 |
+| 转写 exit 2（0 段） | 无声/语言选错/VAD 过严 | 查音频有无声、`--lang` 换对、换模型；试 `--chunk-sec 0` |
+| 转写报 `model.bin` 未找到/下载失败 | 首次权重未下或 HF_ENDPOINT 不通 | 确认 `HF_ENDPOINT=https://hf-mirror.com`；preflight 查缓存 |
+| 模型缓存只占几 MB（仅配置） | 权重未下载 | 首次运行会自动下载；medium≈1.5GB |
+| `av.open() got an unexpected keyword argument 'metadata_errors'` | faster-whisper 的 av 解码与当前 av 版本不兼容 | 用 `scripts/transcribe_audio.py`（已用 wave+numpy 绕开） |
+| `verify_quotes.py` exit 1 | 引文/时间戳对不上原文 | 回查 transcript 修正摘要，重新校验后再交付 |
 
 ## 常见坑
 
+- B站 `--list-subs` 只出现 `danmaku` 时并非"有字幕"：弹幕不是字幕轨，不可当正文用。
 - B站 `--write-subs` 常只有 AI 生成字幕，错字多：总结时对疑似错字按上下文理解，
   但引用原文时保留原样并标注"[字幕原文如此]"。
 - `.ass` 多语种轨（如中英双语、评论轨）：先 `--format stamps` 看一眼，噪音多就
